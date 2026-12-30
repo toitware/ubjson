@@ -2525,3 +2525,145 @@ func TestCustomUnmarshaler(t *testing.T) {
 		require.Equal(t, expected, out)
 	})
 }
+
+func TestMalformedLengthAndArrayBounds(t *testing.T) {
+	malformedInputs := []struct {
+		name string
+		data []byte
+	}{
+		// Negative lengths for strings, object keys, arrays, and objects.
+		{"negative string length int8", []byte{'S', 'i', 0xff}},
+		{"negative string length int16", []byte{'S', 'I', 0x80, 0x00}},
+		{"negative string length int32", []byte{'S', 'l', 0x80, 0x00, 0x00, 0x00}},
+		{"negative string length int64", []byte{'S', 'L', 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}},
+		{"negative object key length", []byte{'{', 'i', 0xff, 'Z', '}'}},
+		{"negative object count", []byte{'{', '#', 'i', 0xff}},
+		{"negative array count", []byte{'[', '#', 'i', 0xff}},
+		{"negative typed array count", []byte{'[', '$', 'U', '#', 'i', 0xff}},
+
+		// Out-of-bounds string lengths including int64 overflow candidates.
+		{"oob string length uint8", []byte{'S', 'U', 0x10, 'a', 'b', 'c'}},
+		{"oob string length int32", []byte{'S', 'l', 0x7f, 0xff, 0xff, 0xff, 'a'}},
+		{"oob string length max int64", []byte{'S', 'L', 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}},
+		{"oob object key length max int64", []byte{'{', 'L', 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}},
+
+		// Unbounded array counts exceeding remaining input.
+		{"untyped array huge count", []byte{'[', '#', 'l', 0x7f, 0xff, 0xff, 0xff}},
+		{"typed uint8 array huge count", []byte{'[', '$', 'U', '#', 'l', 0x7f, 0xff, 0xff, 0xff}},
+		{"typed int32 array overflow count", []byte{'[', '$', 'l', '#', 'l', 0x40, 0x00, 0x00, 0x00}},
+		{"typed int64 array max int64 count", []byte{'[', '$', 'L', '#', 'L', 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}},
+		{"typed int16 array truncated", []byte{'[', '$', 'I', '#', 'U', 0x02, 0x00, 0x01, 0x00}},
+
+		// Zero-byte typed array amplification and uncounted zero-byte typed arrays.
+		{"zero-byte null array huge count", []byte{'[', '$', 'Z', '#', 'l', 0x7f, 0xff, 0xff, 0xff}},
+		{"zero-byte true array huge count", []byte{'[', '$', 'T', '#', 'l', 0x7f, 0xff, 0xff, 0xff}},
+		{"zero-byte false array huge count", []byte{'[', '$', 'F', '#', 'l', 0x7f, 0xff, 0xff, 0xff}},
+		{"zero-byte null array above limit", []byte{'[', '$', 'Z', '#', 'l', 0x00, 0x10, 0x00, 0x01}},
+		{"uncounted zero-byte null array", []byte{'[', '$', 'Z'}},
+		{"uncounted zero-byte true array", []byte{'[', '$', 'T'}},
+		{"uncounted zero-byte false array", []byte{'[', '$', 'F'}},
+	}
+
+	for _, tc := range malformedInputs {
+		t.Run(tc.name+"/interface", func(t *testing.T) {
+			var dst interface{}
+			err := Unmarshal(tc.data, &dst)
+			require.Error(t, err)
+			_, isSyntax := err.(*SyntaxError)
+			assert.True(t, isSyntax, "expected *SyntaxError, got %T: %v", err, err)
+		})
+	}
+
+	arrayInputs := []struct {
+		name string
+		data []byte
+	}{
+		{"negative array count", []byte{'[', '#', 'i', 0xff}},
+		{"untyped array huge count", []byte{'[', '#', 'l', 0x7f, 0xff, 0xff, 0xff}},
+		{"typed uint8 array huge count", []byte{'[', '$', 'U', '#', 'l', 0x7f, 0xff, 0xff, 0xff}},
+		{"typed int32 array overflow count", []byte{'[', '$', 'l', '#', 'l', 0x40, 0x00, 0x00, 0x00}},
+		{"typed int64 array max int64 count", []byte{'[', '$', 'L', '#', 'L', 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}},
+		{"zero-byte null array huge count", []byte{'[', '$', 'Z', '#', 'l', 0x7f, 0xff, 0xff, 0xff}},
+		{"zero-byte true array huge count", []byte{'[', '$', 'T', '#', 'l', 0x7f, 0xff, 0xff, 0xff}},
+		{"zero-byte false array huge count", []byte{'[', '$', 'F', '#', 'l', 0x7f, 0xff, 0xff, 0xff}},
+		{"zero-byte null array above limit", []byte{'[', '$', 'Z', '#', 'l', 0x00, 0x10, 0x00, 0x01}},
+		{"uncounted zero-byte null array", []byte{'[', '$', 'Z'}},
+	}
+
+	for _, tc := range arrayInputs {
+		t.Run(tc.name+"/typed_slice", func(t *testing.T) {
+			var dst []interface{}
+			err := Unmarshal(tc.data, &dst)
+			require.Error(t, err)
+			_, isSyntax := err.(*SyntaxError)
+			assert.True(t, isSyntax, "expected *SyntaxError, got %T: %v", err, err)
+		})
+
+		t.Run(tc.name+"/typed_bool_slice", func(t *testing.T) {
+			var dst []bool
+			err := Unmarshal(tc.data, &dst)
+			require.Error(t, err)
+			_, isSyntax := err.(*SyntaxError)
+			assert.True(t, isSyntax, "expected *SyntaxError, got %T: %v", err, err)
+		})
+
+		t.Run(tc.name+"/fixed_array", func(t *testing.T) {
+			var dst [2]interface{}
+			err := Unmarshal(tc.data, &dst)
+			require.Error(t, err)
+			_, isSyntax := err.(*SyntaxError)
+			assert.True(t, isSyntax, "expected *SyntaxError, got %T: %v", err, err)
+		})
+
+		t.Run(tc.name+"/custom_unmarshaler", func(t *testing.T) {
+			var dst ArrayUnmarshaler
+			err := Unmarshal(tc.data, &dst)
+			require.Error(t, err)
+			_, isSyntax := err.(*SyntaxError)
+			assert.True(t, isSyntax, "expected *SyntaxError, got %T: %v", err, err)
+		})
+
+		t.Run(tc.name+"/skipped_unknown_field", func(t *testing.T) {
+			wrapped := append([]byte{'{', 'U', 1, 'x'}, tc.data...)
+			wrapped = append(wrapped, '}')
+			var dst Empty
+			err := Unmarshal(wrapped, &dst)
+			require.Error(t, err)
+			_, isSyntax := err.(*SyntaxError)
+			assert.True(t, isSyntax, "expected *SyntaxError, got %T: %v", err, err)
+		})
+	}
+}
+
+func TestValidZeroByteTypedArrays(t *testing.T) {
+	t.Run("small null array into interface", func(t *testing.T) {
+		var dst interface{}
+		require.NoError(t, Unmarshal([]byte{'[', '$', 'Z', '#', 'U', 3}, &dst))
+		assert.Equal(t, []interface{}{nil, nil, nil}, dst)
+	})
+
+	t.Run("bool array above initial prealloc cap", func(t *testing.T) {
+		// 2048 true elements (> maxZeroBytePrealloc, <= maxZeroByteArrayCount).
+		data := []byte{'[', '$', 'T', '#', 'I', 0x08, 0x00}
+
+		var dstSlice []bool
+		require.NoError(t, Unmarshal(data, &dstSlice))
+		require.Len(t, dstSlice, 2048)
+		assert.True(t, dstSlice[0])
+		assert.True(t, dstSlice[2047])
+
+		var dstIface interface{}
+		require.NoError(t, Unmarshal(data, &dstIface))
+		arr, ok := dstIface.([]interface{})
+		require.True(t, ok)
+		require.Len(t, arr, 2048)
+		assert.Equal(t, true, arr[0])
+		assert.Equal(t, true, arr[2047])
+	})
+
+	t.Run("empty uncounted zero-byte array", func(t *testing.T) {
+		var dst []bool
+		require.NoError(t, Unmarshal([]byte{'[', '$', 'F', ']'}, &dst))
+		assert.Empty(t, dst)
+	})
+}

@@ -235,6 +235,58 @@ func (d *decodeState) skipAtMarker(marker byte) error {
 	}
 }
 
+const (
+	maxInt                = int(^uint(0) >> 1)
+	maxZeroByteArrayCount = 1 << 20
+	maxZeroBytePrealloc   = 1024
+)
+
+func isZeroByteMarker(marker byte) bool {
+	return marker == markerNullLiteral || marker == markerTrueLiteral || marker == markerFalseLiteral
+}
+
+func fixedTypeSize(marker byte) int {
+	switch marker {
+	case markerInt8Literal, markerUint8Literal:
+		return 1
+	case markerInt16Literal:
+		return 2
+	case markerInt32Literal, markerFloat32Literal:
+		return 4
+	case markerInt64Literal, markerFloat64Literal:
+		return 8
+	default:
+		return 0
+	}
+}
+
+func (d *decodeState) validateArrayCount(typeMarker byte, count int) (int, error) {
+	if count < 0 {
+		return 0, &SyntaxError{"invalid negative UBJSON array count", int64(d.readIndex())}
+	}
+	if isZeroByteMarker(typeMarker) {
+		if count > maxZeroByteArrayCount {
+			return 0, &SyntaxError{"UBJSON array count exceeds maximum for zero-byte element type", int64(d.readIndex())}
+		}
+		if count > maxZeroBytePrealloc {
+			return maxZeroBytePrealloc, nil
+		}
+		return count, nil
+	}
+	remaining := len(d.data) - d.off
+	if remaining < 0 {
+		remaining = 0
+	}
+	elemSize := fixedTypeSize(typeMarker)
+	if elemSize == 0 {
+		elemSize = 1
+	}
+	if count > remaining/elemSize {
+		return 0, &SyntaxError{"unexpected end of UBJSON input", int64(len(d.data))}
+	}
+	return count, nil
+}
+
 func (d *decodeState) skipLiteral(marker byte) error {
 	switch marker {
 	default:
@@ -261,6 +313,9 @@ func (d *decodeState) skipLiteral(marker byte) error {
 		if err != nil {
 			return err
 		}
+		if length > len(d.data)-d.off {
+			return &SyntaxError{"unexpected end of UBJSON input", int64(len(d.data))}
+		}
 
 		d.off += length
 	}
@@ -278,6 +333,9 @@ func (d *decodeState) readLength() (int, error) {
 			return 0, err
 		}
 		v, _ := extractNumber(marker, d.data[start:d.off])
+		if v < 0 || v > int64(maxInt) {
+			return 0, &SyntaxError{"invalid UBJSON length", int64(d.readIndex())}
+		}
 		return int(v), nil
 	}
 
@@ -357,9 +415,13 @@ func (d *decodeState) array(v reflect.Value) error {
 	}
 
 	count := -1
+	prealloc := 0
 	if d.isMarker(markerCount) {
 		var err error
 		if count, err = d.readLength(); err != nil {
+			return err
+		}
+		if prealloc, err = d.validateArrayCount(typeMarker, count); err != nil {
 			return err
 		}
 	}
@@ -372,6 +434,8 @@ func (d *decodeState) array(v reflect.Value) error {
 			}
 		} else if d.isMarker(markerArrayEnd) {
 			break
+		} else if isZeroByteMarker(typeMarker) {
+			return &SyntaxError{"zero-byte typed UBJSON array requires count", int64(d.readIndex())}
 		}
 
 		// Get element of array, growing if necessary.
@@ -383,7 +447,12 @@ func (d *decodeState) array(v reflect.Value) error {
 					newcap = 4
 				}
 				if count >= 0 {
-					newcap = count
+					if v.Cap() == 0 && prealloc > newcap {
+						newcap = prealloc
+					}
+					if newcap > count {
+						newcap = count
+					}
 				}
 				newv := reflect.MakeSlice(v.Type(), v.Len(), newcap)
 				reflect.Copy(newv, v)
@@ -894,7 +963,11 @@ func (d *decodeState) arrayInterface() ([]interface{}, error) {
 		if count, err = d.readLength(); err != nil {
 			return nil, err
 		}
-		v = make([]interface{}, 0, count)
+		prealloc, err := d.validateArrayCount(typeMarker, count)
+		if err != nil {
+			return nil, err
+		}
+		v = make([]interface{}, 0, prealloc)
 	} else {
 		v = make([]interface{}, 0)
 	}
@@ -907,6 +980,8 @@ func (d *decodeState) arrayInterface() ([]interface{}, error) {
 			}
 		} else if d.isMarker(markerArrayEnd) {
 			break
+		} else if isZeroByteMarker(typeMarker) {
+			return nil, &SyntaxError{"zero-byte typed UBJSON array requires count", int64(d.readIndex())}
 		}
 
 		eType := typeMarker
@@ -1145,23 +1220,17 @@ func (d *decodeState) readArray() ([]byte, error) {
 		if count, err = d.readLength(); err != nil {
 			return nil, err
 		}
+		if _, err = d.validateArrayCount(typeMarker, count); err != nil {
+			return nil, err
+		}
 	}
 
 	if typeMarker != 0 && count >= 0 {
 		// If the type is of fixed length, we can return early by multiplying the number of elements by the size of the type.
-		var typeSize int
-		switch typeMarker {
-		case markerInt8Literal, markerUint8Literal:
-			typeSize = 1
-		case markerInt16Literal:
-			typeSize = 2
-		case markerInt32Literal, markerFloat32Literal:
-			typeSize = 4
-		case markerInt64Literal, markerFloat64Literal:
-			typeSize = 8
-		}
-
-		if typeSize > 0 {
+		if typeSize := fixedTypeSize(typeMarker); typeSize > 0 {
+			if count > (len(d.data)-d.off)/typeSize {
+				return nil, &SyntaxError{"unexpected end of UBJSON input", int64(len(d.data))}
+			}
 			d.off += typeSize * count
 			return d.data[arrStart:d.off], nil
 		}
@@ -1175,6 +1244,8 @@ func (d *decodeState) readArray() ([]byte, error) {
 			}
 		} else if d.isMarker(markerArrayEnd) {
 			break
+		} else if isZeroByteMarker(typeMarker) {
+			return nil, &SyntaxError{"zero-byte typed UBJSON array requires count", int64(d.readIndex())}
 		}
 
 		eType := typeMarker
